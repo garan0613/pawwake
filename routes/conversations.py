@@ -37,7 +37,10 @@ async def api_conversation_messages(
         return {"error": "对话持久化未启用"}
     try:
         pool = await db_core.get_pool()
-        state_filter = "deleted_at IS NOT NULL" if deleted else "deleted_at IS NULL"
+        state_filter = (
+            "deleted_at IS NOT NULL AND deletion_scope IS DISTINCT FROM 'superseded'"
+            if deleted else "deleted_at IS NULL"
+        )
         async with pool.acquire() as conn:
             total = await conn.fetchval(
                 f"""SELECT COUNT(*) FROM conversations
@@ -45,12 +48,13 @@ async def api_conversation_messages(
                 session_id,
             )
             rows = await conn.fetch(f"""
-                SELECT id, role, content, created_at
+                SELECT id, event_id, role, content, created_at
                 FROM conversations WHERE session_id = $1 AND {state_filter}
                 ORDER BY created_at DESC
                 LIMIT $2 OFFSET $3
             """, session_id, limit, offset)
-        msgs = [{"id": r["id"], "role": r["role"], "content": r["content"],
+        msgs = [{"id": r["id"], "event_id": r["event_id"],
+                 "role": r["role"], "content": r["content"],
                  "created_at": r["created_at"].isoformat() if r.get("created_at") else None} for r in rows]
         return {"messages": msgs, "total": total}
     except Exception:

@@ -427,6 +427,7 @@ def _build_memory_extraction_messages(
     assistant_msg: str,
     interval: int,
     assistant_source_id: int = None,
+    assistant_source_event_id: str = None,
 ) -> tuple[list, int]:
     """按逻辑轮截取近期上下文，并附上本轮最终 assistant 回复。"""
     non_system = [
@@ -443,10 +444,15 @@ def _build_memory_extraction_messages(
             source_id = msg.get("_source_message_id")
             if isinstance(source_id, int) and not isinstance(source_id, bool):
                 item["_source_message_id"] = source_id
+            source_event_id = msg.get("_source_event_id")
+            if isinstance(source_event_id, str) and source_event_id:
+                item["_source_event_id"] = source_event_id
             messages.append(item)
     assistant = {"role": "assistant", "content": assistant_msg}
     if isinstance(assistant_source_id, int) and not isinstance(assistant_source_id, bool):
         assistant["_source_message_id"] = assistant_source_id
+    if isinstance(assistant_source_event_id, str) and assistant_source_event_id:
+        assistant["_source_event_id"] = assistant_source_event_id
     messages.append(assistant)
     return messages, len(recent_rounds)
 

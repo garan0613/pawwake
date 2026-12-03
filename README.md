@@ -4,7 +4,7 @@
   <img src="https://raw.githubusercontent.com/DasterProkio/awesome-ai-companion/main/assets/featured-in-awesome-ai-companion.png" alt="Featured in Awesome AI Companion" height="24">
 </a>
 
-**4.2.1 · Madeleine**
+**4.3.0 · Madeleine**
 
 *Follow the pawprints back.*
 
@@ -23,7 +23,7 @@ Give your AI long-term memory. A lightweight proxy gateway that adds a memory la
 - **自定义人设** — 可用 `system_prompt.txt` 提供默认人设，也可在 Dashboard 热更新运行时人设
 - **长期记忆** — 自动从对话中提取关键信息，下次聊天时自动回忆相关内容
 - **三层记忆架构 + 常驻标记** — 碎片（自动提取的原始记忆）→ 事件（整理合并后的完整事件）→ 核心（手动标记的重要记忆），支持 AI 生成可编辑的整理草稿、核心候选、手动合并、撤回合并和查看来源；任意一层的记忆都可以设为常驻，绕过检索门限稳定注入，活跃常驻正文总计最多 4000 字，并占用现有记忆注入名额
-- **MCP 记忆工具** — 通过 `/mcp` 向支持 MCP 的前端提供添加、搜索、列出、更新、软删除、恢复、常驻和取消常驻八个工具
+- **MCP 记忆工具** — 通过 `/mcp` 向支持 MCP 的前端提供添加、查看来源原文、搜索、列出、更新、软删除、恢复、常驻和取消常驻九个工具
 - **分区缓存** — 自动管理对话上下文，通过 A/B 区轮转 + 摘要压缩，利用 prompt caching 大幅节省 token 费用。兼容 tool 调用消息
 - **对话线管理** — 固定 session ID 实现跨平台对话衔接，支持多对话线切换、摘要编辑
 - **对话记录** — 浏览、搜索、批量管理历史对话，支持 session 合并
@@ -142,7 +142,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 | `FORCE_STREAM（可选）` | 强制所有请求走流式传输（解决部分客户端thinking不显示） | `false` |
 | `REASONING_EFFORT（可选）` | 推理强度（low/medium/high），注入请求启用思维链。注意部分模型不支持 medium | 留空不注入 |
 
-开启 `MEMORY_SOURCE_DEDUPE_ENABLED` 后，分区缓存、记忆注入与原始对话召回同时开启时，Pawwake 会做跨通道的原文优先去重：上线后新提取的一层碎片会记录逐条证据消息；本轮实际注入的原文完整覆盖全部证据时，该碎片退出记忆候选，后排仍达阈值的候选自然递补。来源未知、证据只覆盖一部分、正文被手动改过的碎片，以及事件和核心记忆都不会被压。已有记忆没有来源记录，升级后行为不变。该开关默认关闭，关闭时不会执行来源覆盖查询。
+开启 `MEMORY_SOURCE_DEDUPE_ENABLED` 后，分区缓存、记忆注入与原始对话召回同时开启时，Pawwake 会做跨通道的原文优先去重：新提取的一层碎片会记录对应的来源对话编号（跨备份恢复保持不变）；本轮实际注入的原文完整覆盖全部来源消息时，该碎片退出记忆候选，后排仍达阈值的候选自然递补。来源未知、来源只覆盖一部分、正文被手动改过的碎片，以及事件和核心记忆都不会被压。升级时会自动将已有的本地来源消息 ID 转为稳定的来源编号；原本没有来源记录的旧记忆行为不变。该开关默认关闭，关闭时不会执行来源覆盖查询。
 
 这与两种短窗 seen 账各管一件事：`MEMORY_SEEN_TTL_HOURS` 防止同一条记忆在当前 session 短期反复注入，`CONVERSATION_SEEN_TTL_HOURS` 防止同一原文片段短期反复召回，原文优先去重只消除同一轮里原文与自动碎片的重复。到期提醒始终保留。
 
@@ -172,7 +172,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 - `X-Gateway-Key: 你的密钥`
 - `Authorization: Bearer 你的密钥`
 
-前端会从该地址发现 `add_memory`、`search_memories`、`list_recent_memories`、`update_memory`、`delete_memory`、`restore_memory`、`pin_memory`、`unpin_memory` 八个工具。`delete_memory` 只把记忆移入归档并立即停止召回，之后可以恢复；永久删除仍只留在 Dashboard。工具通过模型请求原生的 `tools` 字段工作，不会写进人设、摘要、分区历史或当前用户消息。
+前端会从该地址发现 `add_memory`、`read_memory_source`、`search_memories`、`list_recent_memories`、`update_memory`、`delete_memory`、`restore_memory`、`pin_memory`、`unpin_memory` 九个工具。其中 `read_memory_source(memory_id, window=3)` 可直接翻看某条记忆对应的原始对话及前后上下文；`add_memory` 也支持可选传入 `source_session`、`source_event_ids` 与 `source_refs_complete` 来记录来源。`delete_memory` 只把记忆移入归档并立即停止召回，之后可以恢复；永久删除仍只留在 Dashboard。工具通过模型请求原生的 `tools` 字段工作，不会写进人设、摘要、分区历史或当前用户消息。
 
 ### 第三阶段：分区缓存（省 token 费）
 
@@ -231,7 +231,7 @@ pawwake/
 ├── auth.py                    # 网关请求头与 Dashboard Cookie 鉴权
 ├── partition_engine.py        # 分区上下文、轮转与摘要
 ├── memory_pipeline.py         # 记忆注入、对话召回与后台提取
-├── mcp_server.py              # 官方 MCP 传输与八个记忆工具
+├── mcp_server.py              # 官方 MCP 传输与九个记忆工具
 ├── recall_rerank.py           # 记忆与对话注入的召回重排
 ├── memory_extractor.py        # AI 记忆提取器
 ├── memory_consolidator.py     # 自动整理预览与核心候选
@@ -268,7 +268,7 @@ pawwake/
 |------|------|------|
 | `/` | GET | 健康检查，查看网关状态 |
 | `/v1/chat/completions` | POST | 核心转发接口（OpenAI 兼容） |
-| `/mcp` | MCP Streamable HTTP | 八个记忆工具；接受 `X-Gateway-Key` 或同密钥 Bearer |
+| `/mcp` | MCP Streamable HTTP | 九个记忆工具；接受 `X-Gateway-Key` 或同密钥 Bearer |
 | `/api/memories` | POST | 显式写入单条记忆；需 `X-Gateway-Key`，支持 `external_id` 幂等重试 |
 | `/v1/models` | GET | 模型列表 |
 | `/dashboard/login` | GET/POST | Dashboard 独立密码登录 |
@@ -423,12 +423,18 @@ A: 每次最多注入 15 条记忆（可调），不会无限增长地消耗 tok
 A: Render 免费层支持 Web Service + PostgreSQL，网关资源消耗很低，够用（注意免费 PostgreSQL 30 天到期，另有 14 天宽限期）。也可以用 Neon 或 Supabase 的免费 PostgreSQL 作为长期方案。LLM API 费用另算（推荐 OpenRouter，按量付费）。
 
 **Q: 怎么备份记忆？换平台会丢数据吗？**
-A: 打开 `https://你的网关地址/dashboard`，在「导出备份」页面下载所有记忆的 JSON，建议定期备份。迁移到新平台后，在「导入记忆」页面选择「JSON 备份恢复」上传导出的文件即可。
+A: 打开 `https://你的网关地址/dashboard`，在「导出备份」页面下载记忆 JSON，也可以在「对话记录」页面一并导出对话历史 JSON，建议定期一起备份。迁移到新平台时，如果希望继续通过记忆翻看当时的原始对话，先在「对话记录」导入对话，再到「导入记忆 → JSON 备份恢复」恢复记忆即可；只恢复记忆也不会丢失来源编号，只是在导入对应对话前暂时无法展示原始上下文。
 
 **Q: 不会写代码能搞吗？**
 A: 能。这个项目的第一个部署者就是不会写代码的——代码是 AI 写的，部署是她自己看文档搞定的。
 
 ## 📋 更新日志
+
+### v4.3.0 · Madeleine（2026-12-03）
+
+- **回看记忆来源原文** — 每条对话消息都会生成跨备份不变的稳定编号，自动提取与手动添加的记忆可记录对应的来源消息；MCP 新增 `read_memory_source` 工具，可直接翻看某条记忆背后的原始对话及前后上下文。合并记忆时也会保留全部已知来源，不会因部分父记忆缺少来源而清空。
+- **跨库迁移保留来源关联** — 记忆备份升级至第 7 版格式（兼容旧版备份导入），同时备份并恢复对话与记忆后，原有的来源关联依然有效。首次升级会为历史对话一次性补齐稳定编号，聊天记录较多时首次启动会比平时稍久。
+- **被改写的旧消息按需留底** — 消息被编辑或重新生成后，如果已有记忆引用了改写前的原话，该旧版本会在后台保留供来源回看，不影响日常搜索、召回与上下文；未被任何记忆引用的旧版本会在满 30 天后自动清理。
 
 ### v4.2.1 · Madeleine（2026-11-28）
 

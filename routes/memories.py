@@ -64,7 +64,7 @@ async def export_memories():
                     mem[key] = str(mem[key])
 
         return {
-            "schema_version": 6,
+            "schema_version": 7,
             "source_database_id": database_instance_id,
             "total": len(memories),
             "exported_at": str(datetime.now()),
@@ -139,6 +139,27 @@ async def api_create_memory(request: Request):
         return JSONResponse(status_code=400, content={"error": "source_session 必须是字符串"})
     source_session = source_session.strip()
 
+    try:
+        source_event_ids = db_memories.normalize_source_event_ids(
+            data.get("source_event_ids")
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+    source_refs_complete = data.get(
+        "source_refs_complete",
+        bool(source_event_ids),
+    )
+    if not isinstance(source_refs_complete, bool):
+        return JSONResponse(
+            status_code=400,
+            content={"error": "source_refs_complete 必须是布尔值"},
+        )
+    if source_refs_complete and not source_event_ids:
+        return JSONResponse(
+            status_code=400,
+            content={"error": "来源完整时必须提供 source_event_ids"},
+        )
+
     external_id = data.get("external_id")
     if external_id is not None and (
         not isinstance(external_id, str) or not external_id.strip()
@@ -156,7 +177,7 @@ async def api_create_memory(request: Request):
             return JSONResponse(status_code=400, content={"error": "event_date 必须是有效的 YYYY-MM-DD 日期"})
 
     try:
-        memory_id = await db_memories.save_memory(
+        save_kwargs = dict(
             content=content,
             importance=importance,
             source_session=source_session,
@@ -165,6 +186,12 @@ async def api_create_memory(request: Request):
             event_date=event_date,
             external_id=external_id,
         )
+        if source_event_ids is not None or "source_refs_complete" in data:
+            save_kwargs.update(
+                source_event_ids=source_event_ids,
+                source_refs_complete=source_refs_complete,
+            )
+        memory_id = await db_memories.save_memory(**save_kwargs)
         if memory_id is None:
             existing = await db_memories.get_memory_by_external_id(external_id)
             if existing is None:
@@ -191,6 +218,8 @@ async def api_create_memory(request: Request):
                 "layer": layer,
                 "event_date": event_date.isoformat() if event_date else None,
                 "source_session": source_session,
+                "source_event_ids": source_event_ids,
+                "source_refs_complete": bool(source_event_ids and source_refs_complete),
                 "external_id": external_id,
                 "is_active": True,
                 "is_pinned": False,
@@ -772,7 +801,7 @@ async def import_memories(request: Request):
 
         # v2+ 版本化备份；跨库导入不能沿用本地 conversations.id 来源。
         schema_version = data.get("schema_version")
-        if schema_version in (2, 3, 4, 5, 6):
+        if schema_version in (2, 3, 4, 5, 6, 7):
             try:
                 database_instance_id = (
                     await db_core.get_gateway_config("database_instance_id")
@@ -783,7 +812,7 @@ async def import_memories(request: Request):
                     memories,
                     schema_version=schema_version,
                     preserve_source_message_ids=(
-                        schema_version >= 5
+                        5 <= schema_version < 7
                         and bool(database_instance_id)
                         and data.get("source_database_id") == database_instance_id
                     ),

@@ -75,6 +75,19 @@ class DatabaseDisabled(RuntimeError):
     """数据库总闸关闭时拒绝创建或返回连接池。"""
 
 
+def normalize_event_id(value, field: str = "event_id") -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} 必须是字符串")
+    normalized = value.strip()
+    if not normalized or len(normalized) > 512:
+        raise ValueError(f"{field} 必须是 1 到 512 字符的非空字符串")
+    return normalized
+
+
+def new_event_id() -> str:
+    return str(uuid.uuid4())
+
+
 async def get_pool() -> asyncpg.Pool:
     global _pool
     if not shared.DATABASE_ENABLED:
@@ -125,6 +138,23 @@ async def _ensure_conversation_bigram_index(pool: asyncpg.Pool) -> bool:
             index_name,
         ))
     return HAS_CONVERSATION_BIGRAM_INDEX
+
+
+async def _ensure_conversation_event_id_index(pool: asyncpg.Pool):
+    index_name = "idx_conversations_event_id"
+    async with pool.acquire() as conn:
+        index_valid = await conn.fetchval(
+            """SELECT indisvalid FROM pg_index
+               WHERE indexrelid = to_regclass($1)""",
+            index_name,
+        )
+        if index_valid is False:
+            await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+        await conn.execute(f"""
+            CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {index_name}
+            ON conversations (event_id);
+        """)
+
 
 async def init_tables():
     global HAS_PGVECTOR, HAS_CONVERSATION_BIGRAM_INDEX
@@ -211,6 +241,65 @@ async def init_tables():
                ON CONFLICT (key) DO NOTHING""",
             str(uuid.uuid4()),
         )
+
+        # event_id 是跨备份与迁移不变的消息身份；本地 SERIAL 只保留给库内操作。
+        await conn.execute("""
+            ALTER TABLE conversations ADD COLUMN IF NOT EXISTS event_id TEXT;
+        """)
+        await conn.execute("""
+            ALTER TABLE conversations
+            ALTER COLUMN event_id SET DEFAULT gen_random_uuid()::text;
+        """)
+        await conn.execute("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'conversations_event_id_not_null'
+                      AND conrelid = 'conversations'::regclass
+                ) THEN
+                    ALTER TABLE conversations
+                    ADD CONSTRAINT conversations_event_id_not_null
+                    CHECK (event_id IS NOT NULL) NOT VALID;
+                END IF;
+            END $$;
+        """)
+        while True:
+            updated = await conn.fetchval("""
+                WITH batch AS (
+                    SELECT id FROM conversations
+                    WHERE event_id IS NULL
+                    ORDER BY id
+                    LIMIT 1000
+                ), updated AS (
+                    UPDATE conversations AS conversation
+                    SET event_id = config.value || ':conversation:' || conversation.id::text
+                    FROM batch,
+                         (SELECT value FROM gateway_config
+                          WHERE key = 'database_instance_id') AS config
+                    WHERE conversation.id = batch.id
+                    RETURNING 1
+                )
+                SELECT COUNT(*) FROM updated;
+            """)
+            if not updated:
+                break
+        await conn.execute("""
+            ALTER TABLE conversations
+            VALIDATE CONSTRAINT conversations_event_id_not_null;
+            ALTER TABLE conversations ALTER COLUMN event_id SET NOT NULL;
+            ALTER TABLE conversations
+            DROP CONSTRAINT conversations_event_id_not_null;
+        """)
+        await conn.execute("""
+            ALTER TABLE conversations
+            ADD COLUMN IF NOT EXISTS supersedes_event_id TEXT;
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_conversations_supersedes_event_id
+            ON conversations (supersedes_event_id)
+            WHERE supersedes_event_id IS NOT NULL;
+        """)
 
         # 分区缓存状态表（存储每个session的轮转状态）
         await conn.execute("""
@@ -302,6 +391,38 @@ async def init_tables():
         """)
         await conn.execute("""
             ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_content_intact BOOLEAN DEFAULT FALSE;
+        """)
+        await conn.execute("""
+            ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_event_ids TEXT[] DEFAULT NULL;
+        """)
+        await conn.execute("""
+            ALTER TABLE memories ADD COLUMN IF NOT EXISTS source_refs_complete BOOLEAN DEFAULT FALSE;
+        """)
+        await conn.execute("""
+            UPDATE memories AS memory
+            SET source_event_ids = (
+                    SELECT COALESCE(
+                        array_agg(matched.event_id ORDER BY matched.first_ord),
+                        '{}'::text[]
+                    )
+                    FROM (
+                        SELECT conversation.event_id, MIN(source.ord) AS first_ord
+                        FROM unnest(memory.source_message_ids)
+                             WITH ORDINALITY AS source(message_id, ord)
+                        JOIN conversations AS conversation
+                          ON conversation.id = source.message_id
+                        GROUP BY conversation.event_id
+                    ) AS matched
+                ),
+                source_refs_complete = (
+                    SELECT COUNT(DISTINCT conversation.id)
+                           = COUNT(DISTINCT source.message_id)
+                    FROM unnest(memory.source_message_ids) AS source(message_id)
+                    LEFT JOIN conversations AS conversation
+                      ON conversation.id = source.message_id
+                )
+            WHERE memory.source_event_ids IS NULL
+              AND cardinality(memory.source_message_ids) > 0;
         """)
 
         # remind_at: 对话里明确的未来约定，到期后强制注入一次；claimed/delivered 记录处理时间与送达时间
@@ -407,6 +528,8 @@ async def init_tables():
             await conn.execute("""
                 ALTER TABLE memories ADD COLUMN IF NOT EXISTS embedding_json TEXT;
             """)
+
+    await _ensure_conversation_event_id_index(pool)
 
     try:
         if not await _ensure_conversation_bigram_index(pool):

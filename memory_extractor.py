@@ -188,14 +188,31 @@ async def extract_memories(messages: List[Dict[str, str]], existing_memories: Li
     # 把对话格式化成文本
     conversation_text = ""
     source_ref_map = {}
-    source_ref_by_id = {}
+    source_ref_by_key = {}
     for msg in messages:
         role = msg.get("role", "unknown")
         content = msg.get("content", "")
         source_id = msg.get("_source_message_id")
-        if isinstance(source_id, int) and not isinstance(source_id, bool):
-            source_ref = source_ref_by_id.setdefault(source_id, len(source_ref_by_id) + 1)
-            source_ref_map[source_ref] = source_id
+        source_event_id = msg.get("_source_event_id")
+        if isinstance(source_event_id, str) and source_event_id.strip():
+            source_event_id = source_event_id.strip()
+        else:
+            source_event_id = None
+        valid_source_id = isinstance(source_id, int) and not isinstance(source_id, bool)
+        source_key = (
+            ("event", source_event_id)
+            if source_event_id
+            else (("message", source_id) if valid_source_id else None)
+        )
+        if source_key is not None:
+            source_ref = source_ref_by_key.setdefault(
+                source_key,
+                len(source_ref_by_key) + 1,
+            )
+            source_ref_map[source_ref] = {
+                "message_id": source_id if valid_source_id else None,
+                "event_id": source_event_id,
+            }
             source_prefix = f"[证据#{source_ref}] "
         else:
             source_prefix = "[证据不可用] "
@@ -331,6 +348,7 @@ async def extract_memories(messages: List[Dict[str, str]], existing_memories: Li
                         candidate_id = None
                     source_refs = mem.get("source_refs")
                     source_message_ids = None
+                    source_event_ids = None
                     if (
                         isinstance(source_refs, list)
                         and source_refs
@@ -341,7 +359,15 @@ async def extract_memories(messages: List[Dict[str, str]], existing_memories: Li
                             for ref in source_refs
                         )
                     ):
-                        source_message_ids = sorted({source_ref_map[ref] for ref in source_refs})
+                        mapped = [source_ref_map[ref] for ref in source_refs]
+                        if all(item["message_id"] is not None for item in mapped):
+                            source_message_ids = sorted({
+                                item["message_id"] for item in mapped
+                            })
+                        if all(item["event_id"] is not None for item in mapped):
+                            source_event_ids = sorted({
+                                item["event_id"] for item in mapped
+                            })
                     valid_memories.append({
                         "content": str(mem["content"]),
                         "importance": int(mem.get("importance", 5)),
@@ -349,6 +375,8 @@ async def extract_memories(messages: List[Dict[str, str]], existing_memories: Li
                         "candidate_id": candidate_id,
                         "remind_at": parse_remind_at(mem.get("remind_at")),
                         "source_message_ids": source_message_ids,
+                        "source_event_ids": source_event_ids,
+                        "source_refs_complete": bool(source_event_ids),
                     })
 
             print(f"📝 从对话中提取了 {len(valid_memories)} 条新记忆（已对比 {len(existing_memories or [])} 条已有记忆）")
