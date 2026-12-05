@@ -1,4 +1,4 @@
-# 🐾 Pawwake · 爪迹
+# <img src="https://raw.githubusercontent.com/garan0613/pawwake/main/static/pawwake-icon.png" alt="Pawwake" height="40" align="absmiddle"> Pawwake · 爪迹
 
 <a href="https://github.com/DasterProkio/awesome-ai-companion">
   <img src="https://raw.githubusercontent.com/DasterProkio/awesome-ai-companion/main/assets/featured-in-awesome-ai-companion.png" alt="Featured in Awesome AI Companion" height="24">
