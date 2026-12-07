@@ -4,7 +4,7 @@
   <img src="https://raw.githubusercontent.com/DasterProkio/awesome-ai-companion/main/assets/featured-in-awesome-ai-companion.png" alt="Featured in Awesome AI Companion" height="24">
 </a>
 
-**4.3.0 · Madeleine**
+**4.3.1 · Madeleine**
 
 *Follow the pawprints back.*
 
@@ -429,6 +429,10 @@ A: 打开 `https://你的网关地址/dashboard`，在「导出备份」页面�
 A: 能。这个项目的第一个部署者就是不会写代码的——代码是 AI 写的，部署是她自己看文档搞定的。
 
 ## 📋 更新日志
+
+### v4.3.1 · Madeleine（2026-12-07）
+
+- **精简召回重排请求** — 交给 Jev 的相关性评分标准改为每次请求只发一份供所有候选共用，不再逐条重复附带，节省输入 token 消耗。
 
 ### v4.3.0 · Madeleine（2026-12-03）
 
