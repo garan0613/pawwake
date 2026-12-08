@@ -12,7 +12,7 @@ server = MCPServer(
     "Pawwake",
     title="Pawwake Memory",
     description="Search and manage Pawwake memories.",
-    version="4.3.1",
+    version="4.3.2",
 )
 
 

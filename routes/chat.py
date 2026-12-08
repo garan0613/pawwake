@@ -20,6 +20,7 @@ from db import memories as db_memories
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+STREAM_FINALIZE_GRACE_SECONDS = 2
 
 
 class _ReminderLeaseKeeper:
@@ -113,26 +114,53 @@ async def _settle_reminder_claims(lease_keeper, pending_reminder_claims, deliver
     await _release_reminder_claims(pending_reminder_claims)
 
 
-async def _close_stream_and_release(stream, pending_reminder_claims):
-    """响应任务退出后（自然结束、客户端断开、建好响应却没开始消费）显式关掉生成器，
-    让它的 finally 立即运行；生成器未启动或收尾被取消时，这里交回剩余提醒。
-    自然结束时两步都是空操作。"""
+def _new_stream_state():
+    return {
+        "terminal": False,
+        "done_seen": False,
+        "stream_finished": False,
+        "response_status": None,
+        "full_response": [],
+        "full_reasoning": [],
+        "stream_usage": {},
+        "final_usage_ready": False,
+        "accumulated_tool_calls": {},
+        "error_body_parts": [],
+        "finalizer_task": None,
+        "start_finalizer": None,
+        "settlement_ready": asyncio.Event(),
+        "finalized": False,
+    }
+
+
+async def _close_stream_and_release(stream, pending_reminder_claims, stream_state):
+    """响应退出后关掉生成器，并等统一收尾完成；未开始消费时只需交回提醒。"""
     try:
         await stream.aclose()
     except Exception as e:
         print(f"⚠️ 关闭流式生成器失败: {e}")
     finally:
+        finalizer_task = stream_state.get("finalizer_task")
+        if finalizer_task is not None:
+            try:
+                await asyncio.shield(finalizer_task)
+            except Exception as e:
+                print(f"⚠️ 流式收尾失败: {e}")
         await _release_reminder_claims(pending_reminder_claims)
 
 
-def _streaming_response(stream, pending_reminder_claims) -> StreamingResponse:
-    """流式响应统一在这里建。Starlette 收到 http.disconnect 只取消发送任务，不会替我们关 body iterator，
-    所以挂 BackgroundTask 在响应任务退出后显式 aclose 并交回剩余提醒。"""
+def _streaming_response(stream, pending_reminder_claims, stream_state) -> StreamingResponse:
+    """Starlette 退出响应任务后显式关闭生成器，并接住取消状态外的统一收尾。"""
     return StreamingResponse(
         stream,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
-        background=BackgroundTask(_close_stream_and_release, stream, pending_reminder_claims),
+        background=BackgroundTask(
+            _close_stream_and_release,
+            stream,
+            pending_reminder_claims,
+            stream_state,
+        ),
     )
 
 
@@ -157,6 +185,92 @@ async def _mark_pending_seen(session_id, pending_fragment_ids, pending_memory_id
         except Exception as e:
             print(f"⚠️ 记忆注入 seen 写入失败，保留待下次重试: {e}")
 
+
+async def _finalize_stream(
+    stream_state,
+    lease_keeper,
+    session_id,
+    user_message,
+    model,
+    extraction_context_messages,
+    extraction_round_count,
+    skip_conversation_log,
+    tool_messages,
+    pending_fragment_ids,
+    pending_memory_ids,
+    pending_reminder_claims,
+):
+    """流式状态只结算一次；由独立任务执行，外层取消不会掐断它。"""
+    if stream_state["finalized"]:
+        return
+    stream_state["finalized"] = True
+
+    if stream_state["terminal"] and not stream_state["settlement_ready"].is_set():
+        try:
+            await asyncio.wait_for(
+                stream_state["settlement_ready"].wait(),
+                timeout=STREAM_FINALIZE_GRACE_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            pass
+
+    assistant_msg = "".join(stream_state["full_response"])
+    full_reasoning = stream_state["full_reasoning"]
+    assistant_reasoning = "".join(full_reasoning) if full_reasoning else None
+    accumulated_tool_calls = stream_state["accumulated_tool_calls"]
+    assistant_tool_calls = list(accumulated_tool_calls.values()) if accumulated_tool_calls else None
+    completed = stream_state["response_status"] == 200 and (
+        stream_state["terminal"] or stream_state["stream_finished"]
+    )
+
+    try:
+        if assistant_reasoning:
+            print(f"🧠 Stream response 包含 reasoning_content ({len(assistant_reasoning)}字符)")
+
+        if stream_state["error_body_parts"]:
+            error_text = b"".join(stream_state["error_body_parts"]).decode("utf-8", errors="ignore")[:500]
+            print(f"❌ 上游错误内容: {error_text}", flush=True)
+
+        if assistant_tool_calls:
+            print(f"🔧 Stream response 包含 {len(assistant_tool_calls)} 个工具调用")
+
+        if completed:
+            await _mark_pending_seen(session_id, pending_fragment_ids, pending_memory_ids)
+
+        if pending_reminder_claims and stream_state["response_status"] == 200 and not stream_state["terminal"]:
+            print("⚠️ 流式 200 但未见到 [DONE]/finish_reason，提醒不记送达并交回")
+
+        stream_usage = stream_state["stream_usage"] if stream_state["final_usage_ready"] else {}
+        if completed and stream_usage:
+            pt = stream_usage.get("prompt_tokens", 0)
+            ct = stream_usage.get("completion_tokens", 0)
+            tt = stream_usage.get("total_tokens", 0)
+            if shared.DATABASE_ENABLED and tt > 0 and not skip_conversation_log:
+                asyncio.create_task(db_conversations.save_token_usage(session_id, model, pt, ct, tt))
+                print(f"📊 Stream Token: {pt} + {ct} = {tt}")
+
+        if completed and shared.conversation_persistence_enabled() and (user_message or tool_messages):
+            asyncio.create_task(
+                memory_pipeline.process_memories_background(
+                    session_id,
+                    user_message,
+                    assistant_msg,
+                    model,
+                    context_messages=extraction_context_messages,
+                    context_round_count=extraction_round_count,
+                    skip_conversation_log=skip_conversation_log,
+                    tool_messages=tool_messages,
+                    assistant_tool_calls=assistant_tool_calls,
+                    assistant_reasoning=assistant_reasoning,
+                )
+            )
+    finally:
+        await _settle_reminder_claims(
+            lease_keeper,
+            pending_reminder_claims,
+            stream_state["terminal"],
+        )
+
 # ============================================================
 # API 接口
 # ============================================================
@@ -174,7 +288,7 @@ async def health_check():
 
     return {
         "status": "running",
-        "gateway": "Pawwake v4.3.1",
+        "gateway": "Pawwake v4.3.2",
         "system_prompt_loaded": len(resolved_system_prompt) > 0,
         "system_prompt_length": len(resolved_system_prompt),
         "database_enabled": shared.DATABASE_ENABLED,
@@ -477,6 +591,7 @@ async def _chat_completions_inner(request: Request, pending_reminder_claims: lis
         print(f"📡 推理字段: {debug_keys}", flush=True)
 
     if is_stream:
+        stream_state = _new_stream_state()
         stream = stream_and_capture(
             headers,
             body,
@@ -490,8 +605,9 @@ async def _chat_completions_inner(request: Request, pending_reminder_claims: lis
             extraction_round_count,
             pending_memory_ids,
             pending_reminder_claims,
+            stream_state,
         )
-        return _streaming_response(stream, pending_reminder_claims)
+        return _streaming_response(stream, pending_reminder_claims, stream_state)
     else:
         # 非流式发送期间延长提醒处理时限；退出时标记送达或交回等待重试
         delivered_ok = False
@@ -554,10 +670,36 @@ async def stream_and_capture(
     extraction_round_count: int = None,
     pending_memory_ids: list = None,
     pending_reminder_claims: list = None,
+    stream_state: dict = None,
 ):
-    """流式发送期间延长提醒处理时限；结束时标记送达或交回等待重试。"""
-    stream_state = {"terminal": False}
+    """流式发送期间延长提醒处理时限；完整回复由一个独立任务统一收尾。"""
+    if stream_state is None:
+        stream_state = _new_stream_state()
     lease_keeper = _start_reminder_lease_keeper(pending_reminder_claims)
+
+    def _start_finalizer():
+        finalizer_task = stream_state["finalizer_task"]
+        if finalizer_task is None:
+            finalizer_task = asyncio.get_running_loop().create_task(
+                _finalize_stream(
+                    stream_state,
+                    lease_keeper,
+                    session_id,
+                    user_message,
+                    model,
+                    extraction_context_messages,
+                    extraction_round_count,
+                    skip_conversation_log,
+                    tool_messages,
+                    pending_fragment_ids,
+                    pending_memory_ids,
+                    pending_reminder_claims,
+                )
+            )
+            stream_state["finalizer_task"] = finalizer_task
+        return finalizer_task
+
+    stream_state["start_finalizer"] = _start_finalizer
     try:
         async for chunk in _stream_and_capture_inner(
             headers,
@@ -576,7 +718,8 @@ async def stream_and_capture(
         ):
             yield chunk
     finally:
-        await _settle_reminder_claims(lease_keeper, pending_reminder_claims, stream_state["terminal"])
+        stream_state["settlement_ready"].set()
+        await asyncio.shield(_start_finalizer())
 
 
 async def _stream_and_capture_inner(
@@ -595,22 +738,90 @@ async def _stream_and_capture_inner(
     stream_state: dict = None,
 ):
     """流式响应 + 捕获完整回复（原始字节透传，确保SSE格式和thinking数据完整）"""
-    full_response = []
-    full_reasoning = []
-    stream_usage = {}
+    full_response = stream_state["full_response"]
+    full_reasoning = stream_state["full_reasoning"]
     line_buffer = ""
-    accumulated_tool_calls = {}  # index -> OpenAI-compatible tool call
-    stream_succeeded = False
-    saw_terminal = False  # 见到 data: [DONE] 或 finish_reason 才算 SSE 完整结束
+    accumulated_tool_calls = stream_state["accumulated_tool_calls"]  # index -> OpenAI-compatible tool call
 
     def _mark_terminal():
-        nonlocal saw_terminal
-        saw_terminal = True
-        if stream_state is not None:
-            stream_state["terminal"] = True
+        stream_state["terminal"] = True
+        start_finalizer = stream_state.get("start_finalizer")
+        if start_finalizer is not None:
+            start_finalizer()
+
+    def _consume_sse_line(raw_line, allow_incomplete=False):
+        line = raw_line.strip()
+        if not line:
+            return True
+        if line == "data: [DONE]":
+            stream_state["done_seen"] = True
+            if not stream_state["terminal"] and stream_state["stream_usage"]:
+                stream_state["final_usage_ready"] = True
+            stream_state["settlement_ready"].set()
+            _mark_terminal()
+            return True
+        if not line.startswith("data: "):
+            return not allow_incomplete
+        try:
+            data = json.loads(line[6:])
+        except (json.JSONDecodeError, TypeError):
+            return not allow_incomplete
+
+        has_finish_reason = False
+        has_current_usage = False
+        try:
+            usage = data.get("usage")
+            if isinstance(usage, dict) and usage:
+                stream_state["stream_usage"] = usage
+                has_current_usage = True
+
+            first_choice = data.get("choices", [{}])[0] if data.get("choices") else {}
+            has_finish_reason = bool(first_choice.get("finish_reason"))
+            delta = first_choice.get("delta", {})
+            content = delta.get("content", "")
+            if content:
+                full_response.append(content)
+
+            reasoning = delta.get("reasoning_content", "")
+            if reasoning:
+                full_reasoning.append(reasoning)
+
+            if "tool_calls" in delta:
+                for tc in delta["tool_calls"]:
+                    idx = tc.get("index", 0)
+                    if idx not in accumulated_tool_calls:
+                        accumulated_tool_calls[idx] = {
+                            "index": idx,
+                            "id": tc.get("id", ""),
+                            "type": tc.get("type", "function"),
+                            "function": {"name": "", "arguments": ""},
+                        }
+                    if tc.get("id"):
+                        accumulated_tool_calls[idx]["id"] = tc["id"]
+                    for key, value in tc.items():
+                        if key not in {"index", "id", "type", "function"}:
+                            accumulated_tool_calls[idx][key] = value
+                    if "function" in tc:
+                        fn = tc["function"]
+                        if fn.get("name"):
+                            accumulated_tool_calls[idx]["function"]["name"] = fn["name"]
+                        if "arguments" in fn:
+                            accumulated_tool_calls[idx]["function"]["arguments"] += fn["arguments"]
+                        for key, value in fn.items():
+                            if key not in {"name", "arguments"}:
+                                accumulated_tool_calls[idx]["function"][key] = value
+        except (AttributeError, KeyError, IndexError, TypeError):
+            pass
+        if has_finish_reason:
+            _mark_terminal()
+        if has_current_usage and stream_state["terminal"]:
+            stream_state["final_usage_ready"] = True
+            stream_state["settlement_ready"].set()
+        return True
 
     async with httpx.AsyncClient(timeout=300) as client:
         async with client.stream("POST", shared.API_BASE_URL, headers=headers, json=body) as response:
+            stream_state["response_status"] = response.status_code
             # 打印上游响应头（排查thinking问题用）
             upstream_ct = response.headers.get("content-type", "")
             print(f"📨 上游响应: status={response.status_code}, content-type={upstream_ct}", flush=True)
@@ -620,110 +831,76 @@ async def _stream_and_capture_inner(
                 msg_summary = [{"role": m.get("role"), "tool_calls": bool(m.get("tool_calls")), "tool_call_id": m.get("tool_call_id", ""), "content_type": type(m.get("content")).__name__} for m in body.get("messages", [])]
                 print(f"❌ 发送的messages结构({len(msg_summary)}条): {msg_summary}", flush=True)
 
-            error_body_parts = []
             is_error = response.status_code != 200
 
-            async for chunk in response.aiter_bytes():
-                if is_error:
-                    error_body_parts.append(chunk)
-                    yield chunk
-                    continue
+            upstream = response.aiter_bytes().__aiter__()
+            held_chunks = []
+            pending_chunk = None
+            try:
+                while True:
+                    try:
+                        if pending_chunk is None:
+                            pending_chunk = asyncio.get_running_loop().create_task(upstream.__anext__())
+                        if held_chunks:
+                            done, _ = await asyncio.wait(
+                                {pending_chunk},
+                                timeout=STREAM_FINALIZE_GRACE_SECONDS,
+                            )
+                            if not done:
+                                stream_state["settlement_ready"].set()
+                                for held_chunk in held_chunks:
+                                    yield held_chunk
+                                held_chunks.clear()
+                                continue
+                        chunk = await asyncio.shield(pending_chunk)
+                        pending_chunk = None
+                    except StopAsyncIteration:
+                        if line_buffer:
+                            _consume_sse_line(line_buffer)
+                            line_buffer = ""
+                        stream_state["stream_finished"] = True
+                        if not stream_state["terminal"] and stream_state["stream_usage"]:
+                            stream_state["final_usage_ready"] = True
+                        stream_state["settlement_ready"].set()
+                        for held_chunk in held_chunks:
+                            yield held_chunk
+                        break
+                    except (httpx.HTTPError, OSError):
+                        if not held_chunks:
+                            raise
+                        stream_state["settlement_ready"].set()
+                        for held_chunk in held_chunks:
+                            yield held_chunk
+                        break
 
-                # 旁路解析先于透传：客户端收到 [DONE] 后可能立刻断开、生成器随即被关，
-                # 终止信号要在 yield 之前登记，外壳才能据此结算送达
-                text = chunk.decode("utf-8", errors="ignore")
-                line_buffer += text
-                while "\n" in line_buffer:
-                    line, line_buffer = line_buffer.split("\n", 1)
-                    line = line.strip()
-                    if line == "data: [DONE]":
-                        _mark_terminal()
-                    if line.startswith("data: ") and line != "data: [DONE]":
-                        try:
-                            data = json.loads(line[6:])
+                    if is_error:
+                        stream_state["error_body_parts"].append(chunk)
+                        yield chunk
+                        continue
 
-                            if "usage" in data:
-                                stream_usage = data["usage"]
+                    # 旁路解析先于透传：客户端收到终止帧后可能立刻断开、生成器随即被关，
+                    # 终止信号要在 yield 之前登记，外壳才能据此结算送达
+                    text = chunk.decode("utf-8", errors="ignore")
+                    line_buffer += text
+                    while "\n" in line_buffer:
+                        line, line_buffer = line_buffer.split("\n", 1)
+                        _consume_sse_line(line)
+                    if line_buffer and _consume_sse_line(line_buffer, allow_incomplete=True):
+                        line_buffer = ""
 
-                            first_choice = data.get("choices", [{}])[0] if data.get("choices") else {}
-                            if first_choice.get("finish_reason"):
-                                _mark_terminal()
-                            delta = first_choice.get("delta", {})
-                            content = delta.get("content", "")
-                            if content:
-                                full_response.append(content)
-
-                            # 收集reasoning_content（deepseek thinking mode）
-                            reasoning = delta.get("reasoning_content", "")
-                            if reasoning:
-                                full_reasoning.append(reasoning)
-
-                            # 累积tool_calls
-                            if "tool_calls" in delta:
-                                for tc in delta["tool_calls"]:
-                                    idx = tc.get("index", 0)
-                                    if idx not in accumulated_tool_calls:
-                                        accumulated_tool_calls[idx] = {
-                                            "index": idx,
-                                            "id": tc.get("id", ""),
-                                            "type": tc.get("type", "function"),
-                                            "function": {"name": "", "arguments": ""}
-                                        }
-                                    if tc.get("id"):
-                                        accumulated_tool_calls[idx]["id"] = tc["id"]
-                                    for key, value in tc.items():
-                                        if key not in {"index", "id", "type", "function"}:
-                                            accumulated_tool_calls[idx][key] = value
-                                    if "function" in tc:
-                                        fn = tc["function"]
-                                        if fn.get("name"):
-                                            accumulated_tool_calls[idx]["function"]["name"] = fn["name"]
-                                        if "arguments" in fn:
-                                            accumulated_tool_calls[idx]["function"]["arguments"] += fn["arguments"]
-                                        for key, value in fn.items():
-                                            if key not in {"name", "arguments"}:
-                                                accumulated_tool_calls[idx]["function"][key] = value
-                        except (json.JSONDecodeError, KeyError, IndexError):
-                            pass
-                # 原始字节直接透传给客户端
-                yield chunk
-            stream_succeeded = response.status_code == 200
-
-    assistant_msg = "".join(full_response)
-    assistant_reasoning = "".join(full_reasoning) if full_reasoning else None
-    assistant_tool_calls = list(accumulated_tool_calls.values()) if accumulated_tool_calls else None
-
-    if assistant_reasoning:
-        print(f"🧠 Stream response 包含 reasoning_content ({len(assistant_reasoning)}字符)")
-
-    # 打印上游错误内容
-    if error_body_parts:
-        error_text = b"".join(error_body_parts).decode("utf-8", errors="ignore")[:500]
-        print(f"❌ 上游错误内容: {error_text}", flush=True)
-
-    if assistant_tool_calls:
-        print(f"🔧 Stream response 包含 {len(assistant_tool_calls)} 个工具调用")
-
-    if stream_succeeded:
-        # seen 账沿用 200 即成功的旧口径；提醒送达账由外壳按终止信号统一结算
-        await _mark_pending_seen(session_id, pending_fragment_ids, pending_memory_ids)
-        if pending_reminder_claims and not saw_terminal:
-            print("⚠️ 流式 200 但未见到 [DONE]/finish_reason，提醒不记送达并交回")
-
-    if stream_usage:
-        pt = stream_usage.get("prompt_tokens", 0)
-        ct = stream_usage.get("completion_tokens", 0)
-        tt = stream_usage.get("total_tokens", 0)
-        if shared.DATABASE_ENABLED and tt > 0 and not skip_conversation_log:
-            asyncio.create_task(db_conversations.save_token_usage(session_id, model, pt, ct, tt))
-            print(f"📊 Stream Token: {pt} + {ct} = {tt}")
-
-    if shared.conversation_persistence_enabled() and (user_message or tool_messages):
-        asyncio.create_task(
-            memory_pipeline.process_memories_background(session_id, user_message, assistant_msg, model,
-                                        context_messages=extraction_context_messages,
-                                        context_round_count=extraction_round_count,
-                                        skip_conversation_log=skip_conversation_log,
-                                        tool_messages=tool_messages, assistant_tool_calls=assistant_tool_calls,
-                                        assistant_reasoning=assistant_reasoning)
-        )
+                    if held_chunks or (
+                        stream_state["terminal"]
+                        and not stream_state["settlement_ready"].is_set()
+                    ):
+                        held_chunks.append(chunk)
+                        if stream_state["settlement_ready"].is_set():
+                            for held_chunk in held_chunks:
+                                yield held_chunk
+                            held_chunks.clear()
+                    else:
+                        # 原始字节直接透传给客户端
+                        yield chunk
+            finally:
+                if pending_chunk is not None:
+                    pending_chunk.cancel()
+                    await asyncio.gather(pending_chunk, return_exceptions=True)

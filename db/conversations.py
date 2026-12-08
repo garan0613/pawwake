@@ -1033,6 +1033,26 @@ async def delete_session_cache_state(session_id: str):
         await conn.execute("DELETE FROM session_cache_state WHERE session_id = $1", session_id)
 
 
+async def get_session_name_conflict(session_id: str):
+    """区分活跃占名与只留在回收站中的对话线。"""
+    pool = await db_core.get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT deleted_cache_valid,
+                      EXISTS (
+                          SELECT 1 FROM conversations
+                          WHERE session_id = $1 AND deleted_at IS NULL
+                      ) AS has_active_messages
+               FROM session_cache_state WHERE session_id = $1""",
+            session_id,
+        )
+    if not row:
+        return None
+    if row["deleted_cache_valid"] is not None and not row["has_active_messages"]:
+        return "recycle_bin"
+    return "exists"
+
+
 async def rename_session_id(old_id: str, new_id: str) -> bool:
     """重命名对话线ID（事务内同时修改三个表）"""
     pool = await db_core.get_pool()

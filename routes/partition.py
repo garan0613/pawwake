@@ -8,6 +8,15 @@ from db import conversations as db_conversations
 
 router = APIRouter()
 
+
+def _thread_conflict_error(session_id: str, conflict):
+    if conflict is None:
+        return None
+    if conflict == "recycle_bin":
+        return f"对话线 '{session_id}' 仍在对话记录回收站中，请先恢复或永久删除"
+    return f"对话线 '{session_id}' 已存在"
+
+
 # ============================================================
 # 对话线管理 API（分区缓存）
 # ============================================================
@@ -82,9 +91,10 @@ async def api_create_thread(request: Request):
         copy_from = body.get("copy_summary_from", "")
         if not new_id:
             return {"error": "session_id 不能为空"}
-        existing = await db_conversations.get_session_cache_state(new_id)
-        if existing.get('updated_at'):
-            return {"error": f"对话线 '{new_id}' 已存在"}
+        conflict = await db_conversations.get_session_name_conflict(new_id)
+        conflict_error = _thread_conflict_error(new_id, conflict)
+        if conflict_error:
+            return {"error": conflict_error}
         summary_parts = []
         if copy_from:
             source = await db_conversations.get_session_cache_state(copy_from)
@@ -121,6 +131,10 @@ async def api_rename_thread(request: Request):
             return {"error": "old_id 和 new_id 不能为空"}
         if old_id == new_id:
             return {"error": "新旧ID相同"}
+        conflict = await db_conversations.get_session_name_conflict(new_id)
+        conflict_error = _thread_conflict_error(new_id, conflict)
+        if conflict_error:
+            return {"error": conflict_error}
         success = await db_conversations.rename_session_id(old_id, new_id)
         if not success:
             return {"error": f"对话线 '{new_id}' 已存在"}

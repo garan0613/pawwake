@@ -4,7 +4,7 @@
   <img src="https://raw.githubusercontent.com/DasterProkio/awesome-ai-companion/main/assets/featured-in-awesome-ai-companion.png" alt="Featured in Awesome AI Companion" height="24">
 </a>
 
-**4.3.1 · Madeleine**
+**4.3.2 · Madeleine**
 
 *Follow the pawprints back.*
 
@@ -429,6 +429,11 @@ A: 打开 `https://你的网关地址/dashboard`，在「导出备份」页面�
 A: 能。这个项目的第一个部署者就是不会写代码的——代码是 AI 写的，部署是她自己看文档搞定的。
 
 ## 📋 更新日志
+
+### v4.3.2 · Madeleine（2026-12-09）
+
+- **流式提前断连不再漏存对话** — 部分客户端在收到回复结束信号后会立即断开连接，现在 Pawwake 仍会完整保存当轮对话、触发记忆提取、标记到期提醒已送达并记录 Token 用量。
+- **回收站同名对话线提示** — 新建或重命名对话线时，若同名对话线仍留在「对话记录」回收站中，会明确提示先恢复或永久删除，不再笼统报错“已存在”。
 
 ### v4.3.1 · Madeleine（2026-12-07）
 
