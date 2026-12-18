@@ -55,7 +55,7 @@ Give your AI long-term memory. A lightweight proxy gateway that adds a memory la
 ### 一键部署
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/garan0613/pawwake)
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/ArCLvn?referralCode=f49Wsa&utm_medium=integration&utm_source=template&utm_campaign=pawwake)
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/pawwake?referralCode=f49Wsa&utm_medium=integration&utm_source=template&utm_campaign=generic)
 
 - **Render**：只建网关，数据库另备（如 [Neon](https://neon.tech)、[Supabase](https://supabase.com) 的免费档）。创建时填写 `DASHBOARD_PASSWORD` 和 `DATABASE_URL`，`GATEWAY_SECRET` 和 `SESSION_SECRET` 自动生成；部署后在服务的 Environment 页复制 `GATEWAY_SECRET` 给客户端用。Neon 连接串末尾如有 `&channel_binding=require`，请删掉这一段。按钮创建的服务默认不自动部署新提交。
 - **Railway**：网关和带 pgvector 的 PostgreSQL 一起建好并自动连接，三个密钥全部自动生成；部署后在 pawwake 服务的 Variables 页查看 `DASHBOARD_PASSWORD` 和 `GATEWAY_SECRET`。Railway 按用量计费；从上面按钮新注册的账号，升级到付费档（Hobby 或 Pro）后可获得 20 美元 Railway 额度。
